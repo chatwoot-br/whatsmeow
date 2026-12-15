@@ -70,6 +70,7 @@ type Client struct {
 	socketLock       sync.RWMutex
 	socketWait       chan struct{}
 	handlerQueueWait chan struct{}
+	connection       atomic.Pointer[connection]
 
 	isLoggedIn            atomic.Bool
 	paired                atomic.Bool
@@ -545,6 +546,10 @@ func (cli *Client) connect(ctx context.Context) error {
 }
 
 func (cli *Client) unlockedConnect(ctx context.Context) error {
+	if handling, ok := ctx.Value(connectionKey{}).(*connection); ok {
+		// A node handler is reconnecting. Its context would keep every earlier connection in memory.
+		ctx = handling.ctx
+	}
 	if cli.Store.Deleted {
 		return store.ErrDeviceDeleted
 	}
@@ -578,11 +583,48 @@ func (cli *Client) unlockedConnect(ctx context.Context) error {
 		fs.Close(0)
 		return fmt.Errorf("noise handshake failed: %w", err)
 	}
+	conn := &connection{ctx: ctx, isOpen: cli.socket.IsConnected}
+	cli.connection.Store(conn)
 	closeWait := make(chan struct{})
 	cli.handlerQueueWait = closeWait
 	go cli.keepAliveLoop(ctx, fs.Context())
-	go cli.handlerQueueLoop(ctx, fs.Context(), queue, closeWait)
+	go cli.handlerQueueLoop(context.WithValue(ctx, connectionKey{}, conn), fs.Context(), queue, closeWait)
 	return nil
+}
+
+// connection tells whether the last socket that completed the noise handshake is open and whether WhatsApp
+// accepted the login on it. Reading it doesn't need socketLock, which a reconnection holds while it dials.
+type connection struct {
+	ctx      context.Context // the one it was opened with
+	isOpen   func() bool
+	loggedIn atomic.Bool
+}
+
+// connectionKey is the context key that gives node handlers the connection their node arrived on.
+// It may already have been replaced by a newer one.
+type connectionKey struct{}
+
+func setConnectionLoggedIn(ctx context.Context, loggedIn bool) {
+	if conn, ok := ctx.Value(connectionKey{}).(*connection); ok {
+		conn.loggedIn.Store(loggedIn)
+	}
+}
+
+// ConnectionState returns whether the client has an open socket and whether WhatsApp has accepted the
+// login on that same socket. Unlike IsConnected, it doesn't block while a reconnection is in progress, and
+// unlike IsLoggedIn, loggedIn is false from the moment the socket is closed.
+func (cli *Client) ConnectionState() (connected, loggedIn bool) {
+	if cli == nil {
+		return false, false
+	}
+	conn := cli.connection.Load()
+	if conn == nil {
+		return false, false
+	}
+	// A login can still be recorded after the socket closes, so it has to be read before isOpen.
+	loggedIn = conn.loggedIn.Load()
+	connected = conn.isOpen()
+	return connected, connected && loggedIn
 }
 
 // IsLoggedIn returns true after the client is successfully connected and authenticated on WhatsApp.
