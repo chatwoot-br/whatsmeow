@@ -702,6 +702,9 @@ func (cli *Client) autoReconnect(ctx context.Context) {
 	if !cli.EnableAutoReconnect || cli.Store.ID == nil {
 		return
 	}
+	// The next Disconnect call closes this channel. Unlike the event, it stays closed when a later connect,
+	// which may get socketLock first, clears the event.
+	disconnected := cli.expectedDisconnect.GetChan()
 	// TODO wait for handler queue to close here?
 	for {
 		autoReconnectDelay := time.Duration(cli.AutoReconnectErrors) * 2 * time.Second
@@ -714,7 +717,16 @@ func (cli *Client) autoReconnect(ctx context.Context) {
 			cli.Log.Debugf("Cancelling automatic reconnect due to context cancellation")
 			return
 		}
-		err := cli.connect(ctx)
+		cli.socketLock.Lock()
+		select {
+		case <-disconnected:
+			cli.socketLock.Unlock()
+			cli.Log.Debugf("Cancelling automatic reconnect due to disconnect while waiting to connect")
+			return
+		default:
+		}
+		err := cli.unlockedConnect(ctx)
+		cli.socketLock.Unlock()
 		if errors.Is(err, ErrAlreadyConnected) {
 			cli.Log.Debugf("Connect() said we're already connected after autoreconnect sleep")
 			return
