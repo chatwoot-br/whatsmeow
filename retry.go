@@ -452,7 +452,10 @@ func (cli *Client) delayedRequestMessageFromPhone(info *types.MessageInfo) {
 }
 
 func (cli *Client) immediateRequestMessageFromPhone(ctx context.Context, info *types.MessageInfo) {
-	if !cli.AutomaticMessageRerequestFromPhone || cli.MessengerConfig != nil {
+	// AutomaticMessageRerequestFromPhone does not decide this: only the phone can supply a message that was
+	// announced without its content. The option also requests messages that failed to decrypt, which their
+	// sender sends again, and a caller that does not drop repeated IDs would handle those twice.
+	if cli.MessengerConfig != nil {
 		return
 	}
 	_, err := cli.SendPeerMessage(ctx, cli.BuildUnavailableMessageRequest(info.Chat, info.Sender, info.ID))
